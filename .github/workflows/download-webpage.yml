@@ -40,6 +40,7 @@ jobs:
         run: |
           npx --yes playwright install --with-deps chromium
           npm install --global single-file-cli
+          npm install --no-save playwright
           CHROME="$(find "$HOME/.cache/ms-playwright" -type f -name chrome -perm -u+x | head -n 1)"
           if [ -z "$CHROME" ]; then
             echo "Could not find the installed Chromium executable."
