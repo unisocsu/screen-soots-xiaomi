@@ -1,0 +1,89 @@
+name: Download Webpage for Offline Viewing
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Full URL of the webpage to save"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Validate URL
+        env:
+          PAGE_URL: ${{ inputs.url }}
+        run: |
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+
+          url = os.environ["PAGE_URL"].strip()
+          parsed = urlparse(url)
+          if parsed.scheme not in ("http", "https") or not parsed.netloc:
+              raise SystemExit("Please provide a complete http:// or https:// URL.")
+          print("URL format looks valid.")
+          PY
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Install Chromium
+        run: |
+          npx --yes playwright install --with-deps chromium
+          CHROME="$(find "$HOME/.cache/ms-playwright" -type f -name chrome -perm -u+x | head -n 1)"
+          if [ -z "$CHROME" ]; then
+            echo "Could not find the installed Chromium executable."
+            exit 1
+          fi
+          echo "CHROME_PATH=$CHROME" >> "$GITHUB_ENV"
+
+      - name: Install SingleFile
+        run: npm install --global single-file-cli
+
+      - name: Save webpage and its resources
+        env:
+          PAGE_URL: ${{ inputs.url }}
+        run: |
+          mkdir -p output
+          single-file "$PAGE_URL" output/page.html --browser-executable-path="$CHROME_PATH"
+          test -s output/page.html
+
+      - name: Add a readme and create ZIP
+        env:
+          PAGE_URL: ${{ inputs.url }}
+        run: |
+          cat > output/README.txt <<EOF
+          Offline webpage capture
+
+          Original URL: $PAGE_URL
+
+          Open page.html in a modern browser.
+          The page and the resources captured by SingleFile are embedded in one HTML file.
+
+          Note: server-side features, live data, login sessions, streaming media, and
+          content that was not loaded during capture may not work offline.
+          EOF
+          cd output
+          zip -9 webpage-offline.zip page.html README.txt
+
+      - name: Upload offline webpage
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-webpage
+          path: output/webpage-offline.zip
+          if-no-files-found: error
+          retention-days: 30
