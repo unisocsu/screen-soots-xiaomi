@@ -97,14 +97,6 @@ jobs:
               print(f'ZIP תקין: {archive.stat().st_size:,} bytes')
           PY
 
-      - name: העלאת הארטיפקט 🚀
-        uses: actions/upload-artifact@v4
-        with:
-          name: downloaded-file
-          path: downloaded-file.zip
-          if-no-files-found: error
-          compression-level: 0
-
       - name: העלאה ל-Magicode ☁️
         id: magicode
         env:
@@ -123,6 +115,9 @@ jobs:
           filename = os.environ.get('ORIGINAL_NAME') or path.name
           total = path.stat().st_size
           print(f'מתחיל העלאה ל-Magicode: {filename} ({total:,} bytes)')
+          upload_started = time.perf_counter()
+          chunk_metrics = []
+          total_retries = 0
 
           prep = requests.post(
               BASE + '/send-file/prep-upload',
@@ -138,6 +133,7 @@ jobs:
           except (ValueError, KeyError, TypeError) as exc:
               raise SystemExit(f'Unexpected prep-upload response: {prep.text[:300]}') from exc
 
+          data_upload_started = time.perf_counter()
           position = 0
           with path.open('rb') as stream:
               while position < total:
@@ -149,6 +145,8 @@ jobs:
                   endpoint = f'{BASE}/send-file/data-upload?{query}&'
                   last_error = None
                   result = None
+                  chunk_started = time.perf_counter()
+                  retries_for_chunk = 0
                   for attempt in range(1, 6):
                       try:
                           response = requests.post(
@@ -164,12 +162,20 @@ jobs:
                       except Exception as exc:
                           last_error = exc
                           if attempt < 5:
+                              retries_for_chunk += 1
+                              total_retries += 1
                               print(f'מקטע {position:,}: ניסיון {attempt} נכשל; מנסה שוב')
                               time.sleep(min(attempt * 2, 10))
                   if result is None:
                       raise SystemExit(f'Chunk failed at byte {position}: {last_error}')
 
+                  chunk_elapsed = time.perf_counter() - chunk_started
+                  chunk_mib = len(chunk) / (1024 * 1024)
+                  chunk_mibs = chunk_mib / chunk_elapsed if chunk_elapsed else 0
+                  chunk_mbps = (len(chunk) * 8 / 1_000_000) / chunk_elapsed if chunk_elapsed else 0
+                  chunk_metrics.append((position + len(chunk), len(chunk), chunk_elapsed, chunk_mibs, chunk_mbps, retries_for_chunk))
                   position += len(chunk)
+                  print(f'מקטע {len(chunk):,} bytes הסתיים תוך {chunk_elapsed:.2f}s | {chunk_mibs:.2f} MiB/s | {chunk_mbps:.2f} Mbps | retries={retries_for_chunk}')
                   print(f'הועלו {position:,}/{total:,} bytes ({position * 100 / total:.1f}%)')
                   if result.get('end') is True:
                       if position != total:
@@ -178,12 +184,37 @@ jobs:
                   if position == total:
                       raise SystemExit('All bytes sent but Magicode did not return end=true')
 
+          upload_elapsed = time.perf_counter() - data_upload_started
+          total_elapsed = time.perf_counter() - upload_started
+          total_mib = total / (1024 * 1024)
+          avg_mibs = total_mib / upload_elapsed if upload_elapsed else 0
+          avg_mbps = (total * 8 / 1_000_000) / upload_elapsed if upload_elapsed else 0
+          print(f'העלאת הנתונים הסתיימה תוך {upload_elapsed:.2f}s | ממוצע {avg_mibs:.2f} MiB/s | {avg_mbps:.2f} Mbps')
+          print(f'זמן כולל כולל הכנת העלאה: {total_elapsed:.2f}s | ניסיונות חוזרים: {total_retries}')
+
           share_url = f'{BASE}/send-file/file/{key_file}/view'
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
               summary.write('## העלאה ל-Magicode הושלמה\n\n')
               summary.write(f'קובץ: {filename}\n\nגודל: {total:,} bytes\n\n')
-              summary.write(f'קישור שיתוף: {share_url}\n')
+              summary.write(f'קישור שיתוף: {share_url}\n\n')
+              summary.write('### מדדי מהירות\n\n')
+              summary.write(f'- זמן העלאת הנתונים: {upload_elapsed:.2f} שניות\n')
+              summary.write(f'- זמן כולל (כולל הכנה): {total_elapsed:.2f} שניות\n')
+              summary.write(f'- מהירות ממוצעת: {avg_mibs:.2f} MiB/s ({avg_mbps:.2f} Mbps)\n')
+              summary.write(f'- ניסיונות חוזרים: {total_retries}\n\n')
+              summary.write('| מקטע עד byte | גודל | זמן | MiB/s | Mbps | Retries |\n|---:|---:|---:|---:|---:|---:|\n')
+              for end_pos, size, elapsed, mibs, mbps, retries in chunk_metrics:
+                  summary.write(f'| {end_pos:,} | {size:,} B | {elapsed:.2f}s | {mibs:.2f} | {mbps:.2f} | {retries} |\n')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write(f'url={share_url}\n')
           print('Magicode upload completed successfully.')
           PY
+
+      - name: העלאת הארטיפקט 🚀
+        uses: actions/upload-artifact@v4
+        with:
+          name: downloaded-file
+          path: downloaded-file.zip
+          if-no-files-found: error
+          compression-level: 0
+
