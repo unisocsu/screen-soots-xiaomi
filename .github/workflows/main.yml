@@ -65,7 +65,7 @@ jobs:
 
           filename = 'downloaded_file'
           cd = response.headers.get('content-disposition', '')
-          match = re.search(r"filename\\*?=(?:UTF-8'')?['\"]?([^'\";]+)", cd, re.IGNORECASE)
+          match = re.search(r"filename\*?=(?:UTF-8'')?['\"]?([^'\";]+)", cd, re.IGNORECASE)
           if match:
               filename = urllib.parse.unquote(match.group(1).strip())
           if filename == 'downloaded_file':
