@@ -9,13 +9,12 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 jobs:
   download-and-pack:
     runs-on: ubuntu-latest
-
     steps:
       - name: הגדרת סביבת Python 🐍
         uses: actions/setup-python@v5
@@ -23,95 +22,58 @@ jobs:
           python-version: '3.10'
 
       - name: התקנת ספריות נדרשות 📦
-        run: |
-          pip install typing_extensions curl_cffi
+        run: pip install typing_extensions curl_cffi requests
 
       - name: הורדת הקובץ דרך הדמיית דפדפן 📥
         env:
-          DOWNLOAD_URL: ${{ inputs.download_url }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # אופציונלי: טוקן אישי (PAT) עם actions:read, לארטיפקטים ממאגר פרטי או ממאגר אחר
-          ARTIFACT_TOKEN: ${{ secrets.ARTIFACT_TOKEN }}
+          DOWNLOAD_URL: \${{ inputs.download_url }}
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_TOKEN: \${{ secrets.ARTIFACT_TOKEN }}
         run: |
           python - <<'PY'
           from curl_cffi import requests
-          import os
-          import urllib.parse
+          import os, urllib.parse, re
           from pathlib import Path
-          import re
 
           url = os.environ['DOWNLOAD_URL'].strip()
           print(f'מתחיל הורדה מתוך: {url}')
-
           default_name = 'downloaded_file'
-
-          # קישור לארטיפקט של GitHub Actions (קישור דפדפן) לא ניתן להורדה בלי הרשאה.
-          # לכן ממירים אותו לקריאת API עם טוקן.
-          art = re.match(
-              r'https://github\.com/([^/]+)/([^/]+)/actions/runs/\d+/artifacts/(\d+)',
-              url
-          )
+          art = re.match(r'https://github\.com/([^/]+)/([^/]+)/actions/runs/\d+/artifacts/(\d+)', url)
 
           if art:
               owner, repo, artifact_id = art.groups()
               default_name = f'artifact-{artifact_id}.zip'
               api_url = f'https://api.github.com/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip'
               token = os.environ.get('ARTIFACT_TOKEN') or os.environ.get('GITHUB_TOKEN')
-              print(f'זוהה ארטיפקט של GitHub, מוריד דרך ה-API: {api_url}')
-
-              r = requests.get(
-                  api_url,
-                  headers={
-                      'Authorization': f'Bearer {token}',
-                      'Accept': 'application/vnd.github+json',
-                      'X-GitHub-Api-Version': '2022-11-28',
-                      'User-Agent': 'artifact-downloader',
-                  },
-                  allow_redirects=False,
-                  timeout=120
-              )
+              r = requests.get(api_url, headers={
+                  'Authorization': f'Bearer {token}',
+                  'Accept': 'application/vnd.github+json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'artifact-downloader',
+              }, allow_redirects=False, timeout=120)
               if r.status_code in (301, 302, 303, 307, 308):
-                  # הכתובת המופנית כבר חתומה - לא שולחים אליה את הטוקן
                   url = r.headers['location']
                   response = requests.get(url, impersonate='chrome', timeout=120)
               else:
                   response = r
               if response.status_code >= 400:
-                  print(f'שגיאה {response.status_code} מה-API: {response.text[:300]}')
-                  print('אם זה 403/404: הגדר secret בשם ARTIFACT_TOKEN (טוקן אישי עם Actions: Read על המאגר המקורי).')
+                  print(f'שגיאה {response.status_code}: {response.text[:300]}')
+                  print('אם זה 403/404: הגדר ARTIFACT_TOKEN עם Actions: Read במאגר המקורי.')
           else:
-              response = requests.get(
-                  url,
-                  impersonate='chrome',
-                  timeout=120
-              )
+              response = requests.get(url, impersonate='chrome', timeout=120)
           response.raise_for_status()
 
           filename = 'downloaded_file'
           cd = response.headers.get('content-disposition', '')
-          match = re.search(r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';]+)', cd, re.IGNORECASE)
+          match = re.search(r'filename\*?=(?:UTF-8\'')?["\']?([^"\';]+)', cd, re.IGNORECASE)
           if match:
               filename = urllib.parse.unquote(match.group(1).strip())
-
           if filename == 'downloaded_file':
-              path_name = Path(urllib.parse.urlparse(url).path).name
-              if path_name:
-                  filename = path_name
-
-          if filename == 'downloaded_file':
-              filename = default_name
-
-          # Keep only a safe filename; never allow directories from the server.
+              filename = Path(urllib.parse.urlparse(url).path).name or default_name
           filename = Path(filename.replace('\\', '/')).name
-          filename = re.sub(r'[^A-Za-z0-9._() -]', '_', filename).strip(' .')
-          if not filename:
-              filename = 'downloaded_file'
-
-          print(f'שומר את הקובץ בשם: {filename}')
-          print(f'גודל: {len(response.content)} בייטים')
-
-          with open(filename, 'wb') as f:
-              f.write(response.content)
+          filename = re.sub(r'[^A-Za-z0-9._() -]', '_', filename).strip(' .') or 'downloaded_file'
+          print(f'Saving {filename}; {len(response.content):,} bytes')
+          Path(filename).write_bytes(response.content)
           PY
 
       - name: יצירת ZIP איכותי 🗜️
@@ -121,30 +83,17 @@ jobs:
           import zipfile
 
           archive = Path('downloaded-file.zip')
-          files = [
-              p for p in Path('.').iterdir()
-              if p.is_file() and p.name not in {archive.name}
-          ]
-
+          files = [p for p in Path('.').iterdir() if p.is_file() and p.name != archive.name]
           if not files:
               raise SystemExit('לא נמצא קובץ לדחיסה')
-
           target = max(files, key=lambda p: p.stat().st_size)
           print(f'דוחס: {target.name} ({target.stat().st_size:,} bytes)')
-
-          with zipfile.ZipFile(
-              archive,
-              'w',
-              compression=zipfile.ZIP_DEFLATED,
-              compresslevel=9
-          ) as zf:
+          with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
               zf.write(target, arcname=target.name)
-
-          # Verify the ZIP before publishing it.
           with zipfile.ZipFile(archive, 'r') as zf:
-              bad_file = zf.testzip()
-              if bad_file:
-                  raise SystemExit(f'ZIP verification failed: {bad_file}')
+              bad = zf.testzip()
+              if bad:
+                  raise SystemExit(f'ZIP verification failed: {bad}')
               print(f'ZIP תקין: {archive.stat().st_size:,} bytes')
           PY
 
@@ -156,17 +105,85 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      - name: פרסום ZIP כ-GitHub Release 📦
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: download-${{ github.run_id }}-${{ github.run_attempt }}
-          name: Download ${{ github.run_number }}
-          body: |
-            קובץ שהורד ונארז אוטומטית על ידי GitHub Actions.
-
-            - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          files: downloaded-file.zip
-          fail_on_unmatched_files: true
-          generate_release_notes: false
+      - name: העלאה ל-Magicode ☁️
+        id: magicode
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FILE_PATH: downloaded-file.zip
+          ORIGINAL_NAME: downloaded-file.zip
+        run: |
+          python - <<'PY'
+          import os, time
+          from pathlib import Path
+          from urllib.parse import urlencode
+          import requests
+
+          BASE = 'https://send.magicode.me'
+          CHUNK_SIZE = 2 * 1024 * 1024
+          path = Path(os.environ['FILE_PATH'])
+          filename = os.environ.get('ORIGINAL_NAME') or path.name
+          total = path.stat().st_size
+          print(f'מתחיל העלאה ל-Magicode: {filename} ({total:,} bytes)')
+
+          prep = requests.post(
+              BASE + '/send-file/prep-upload',
+              json={'size': total, 'filename': filename},
+              headers={'Accept': 'application/json, text/javascript, */*; q=0.01',
+                       'X-Requested-With': 'XMLHttpRequest'},
+              timeout=60,
+          )
+          prep.raise_for_status()
+          try:
+              keys = prep.json()
+              key_upload, key_file = keys['keyUpload'], keys['keyFile']
+          except (ValueError, KeyError, TypeError) as exc:
+              raise SystemExit(f'Unexpected prep-upload response: {prep.text[:300]}') from exc
+
+          position = 0
+          with path.open('rb') as stream:
+              while position < total:
+                  chunk = stream.read(CHUNK_SIZE)
+                  if not chunk:
+                      raise SystemExit(f'Unexpected EOF at byte {position}')
+                  query = urlencode({'position': position, 'length': len(chunk),
+                                     'keyUpload': key_upload, 'keyFile': key_file})
+                  endpoint = f'{BASE}/send-file/data-upload?{query}&'
+                  last_error = None
+                  result = None
+                  for attempt in range(1, 6):
+                      try:
+                          response = requests.post(
+                              endpoint,
+                              files={'file': ('blob', chunk, 'application/octet-stream')},
+                              timeout=(30, 300),
+                          )
+                          response.raise_for_status()
+                          result = response.json()
+                          if result.get('ok') is not True:
+                              raise RuntimeError(f'Chunk rejected: {response.text[:200]}')
+                          break
+                      except Exception as exc:
+                          last_error = exc
+                          if attempt < 5:
+                              print(f'מקטע {position:,}: ניסיון {attempt} נכשל; מנסה שוב')
+                              time.sleep(min(attempt * 2, 10))
+                  if result is None:
+                      raise SystemExit(f'Chunk failed at byte {position}: {last_error}')
+
+                  position += len(chunk)
+                  print(f'הועלו {position:,}/{total:,} bytes ({position * 100 / total:.1f}%)')
+                  if result.get('end') is True:
+                      if position != total:
+                          raise SystemExit('Magicode signaled end before all bytes were sent')
+                      break
+                  if position == total:
+                      raise SystemExit('All bytes sent but Magicode did not return end=true')
+
+          share_url = f'{BASE}/send-file/file/{key_file}/view'
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write('## העלאה ל-Magicode הושלמה\n\n')
+              summary.write(f'קובץ: {filename}\n\nגודל: {total:,} bytes\n\n')
+              summary.write(f'קישור שיתוף: {share_url}\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'url={share_url}\n')
+          print('Magicode upload completed successfully.')
+          PY
