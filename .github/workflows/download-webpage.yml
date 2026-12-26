@@ -164,6 +164,7 @@ jobs:
               except Exception as exc:
                   raise RuntimeError(f"Magicode returned a non-JSON response: {raw[:300]!r}") from exc
 
+          overall_started = time.monotonic()
           prep_body = json.dumps({"size": size, "filename": filename}).encode("utf-8")
           prep_headers = {
               "Content-Type": "application/json; charset=utf-8",
@@ -244,7 +245,7 @@ jobs:
           total_mib = size / 1024 / 1024
           average_mib_s = total_mib / max(upload_seconds, 0.001)
           average_mbps = average_mib_s * 8.388608
-          total_seconds = time.monotonic() - started
+          total_seconds = time.monotonic() - overall_started
 
           share_url = f"{BASE}/send-file/file/{key_file}/view"
           if len(key_file) > 12:
@@ -254,7 +255,8 @@ jobs:
           masked_url = f"{BASE}/send-file/file/{masked_key}/view"
 
           print("Magicode upload completed and verified.")
-          print(f"Upload duration: {upload_seconds:.2f}s")
+          print(f"Data upload duration: {upload_seconds:.2f}s")
+          print(f"Total Magicode duration (including preparation): {total_seconds:.2f}s")
           print(f"Average speed: {average_mib_s:.2f} MiB/s ({average_mbps:.2f} Mbps)")
           print(f"Retries: {retry_count}")
           print(f"Share link: {masked_url}")
