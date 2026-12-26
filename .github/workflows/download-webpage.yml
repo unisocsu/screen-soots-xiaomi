@@ -138,13 +138,23 @@ jobs:
                 console.log("Network did not become fully idle; continuing after the bounded wait.");
               });
 
-              const stats = await page.evaluate(() => ({
-                title: document.title,
-                imageElements: document.images.length,
-                loadedImages: [...document.images].filter(img => img.complete && img.naturalWidth > 0).length,
-                brokenImages: [...document.images].filter(img => img.complete && img.naturalWidth === 0).length,
-                resourceCount: performance.getEntriesByType("resource").length
-              }));
+              const stats = await page.evaluate(() => {
+                const mediaCandidates = new Set();
+                for (const element of document.querySelectorAll("video[src], video source[src], audio[src], audio source[src]")) {
+                  if (element.src) mediaCandidates.add(element.src);
+                }
+                for (const entry of performance.getEntriesByType("resource")) {
+                  if (/\\.(mp4|webm|ogv|ogg|mov|m4v)(?:[?#]|$)/i.test(entry.name)) mediaCandidates.add(entry.name);
+                }
+                return {
+                  title: document.title,
+                  imageElements: document.images.length,
+                  loadedImages: [...document.images].filter(img => img.complete && img.naturalWidth > 0).length,
+                  brokenImages: [...document.images].filter(img => img.complete && img.naturalWidth === 0).length,
+                  resourceCount: performance.getEntriesByType("resource").length,
+                  mediaCandidates: [...mediaCandidates]
+                };
+              });
               fs.writeFileSync("output/capture-metadata.json", JSON.stringify({
                 ...stats,
                 failedRequests
@@ -182,6 +192,99 @@ jobs:
           if [ ! -f output/capture-mode.txt ]; then
             echo "singlefile" > output/capture-mode.txt
           fi
+
+      - name: Download accessible direct video files
+        run: |
+          mkdir -p output/videos
+          cat > download_media.py <<'PY'
+          import hashlib
+          import json
+          import mimetypes
+          import re
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+          from urllib.parse import urlparse, unquote
+
+          root = Path("output")
+          metadata_path = root / "capture-metadata.json"
+          metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+          candidates = metadata.get("mediaCandidates", [])
+          max_each = 250 * 1024 * 1024
+          max_total = 500 * 1024 * 1024
+          max_files = 20
+          downloaded = []
+          skipped = []
+          total = 0
+          replacements = {}
+
+          for url in candidates:
+              parsed = urlparse(url)
+              path_lower = parsed.path.lower()
+              if parsed.scheme not in ("http", "https"):
+                  skipped.append({"url": url, "reason": "not a direct HTTP(S) URL"})
+                  continue
+              if path_lower.endswith((".m3u8", ".mpd")):
+                  skipped.append({"url": url, "reason": "streaming playlist (HLS/DASH), not a direct video file"})
+                  continue
+              if not path_lower.endswith((".mp4", ".webm", ".ogv", ".ogg", ".mov", ".m4v")):
+                  skipped.append({"url": url, "reason": "no supported direct-video file extension"})
+                  continue
+              if len(downloaded) >= max_files:
+                  skipped.append({"url": url, "reason": "file-count limit reached"})
+                  continue
+
+              digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+              suffix = Path(unquote(parsed.path)).suffix.lower()
+              destination = root / "videos" / f"{digest}{suffix}"
+              request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 offline-capture"})
+              try:
+                  with urllib.request.urlopen(request, timeout=35) as response:
+                      content_type = response.headers.get("Content-Type", "").split(";")[0].lower()
+                      length = response.headers.get("Content-Length")
+                      if length and int(length) > max_each:
+                          raise ValueError("file exceeds 250 MiB per-file limit")
+                      if content_type and not content_type.startswith("video/") and content_type not in ("application/octet-stream", "application/ogg"):
+                          raise ValueError(f"unexpected content type: {content_type}")
+                      written = 0
+                      with destination.open("wb") as output:
+                          while True:
+                              chunk = response.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              written += len(chunk)
+                              if written > max_each or total + written > max_total:
+                                  raise ValueError("download size limit reached")
+                              output.write(chunk)
+                  if written == 0:
+                      raise ValueError("empty response")
+                  total += written
+                  relative = f"videos/{destination.name}"
+                  replacements[url] = relative
+                  downloaded.append({"url": url, "file": relative, "bytes": written, "content_type": content_type})
+                  print(f"Saved direct video: {relative} ({written:,} bytes)")
+              except Exception as error:
+                  destination.unlink(missing_ok=True)
+                  skipped.append({"url": url, "reason": str(error)})
+                  print(f"Skipped media URL: {str(error)[:180]}")
+
+          html_path = root / "page.html"
+          html = html_path.read_text(encoding="utf-8", errors="replace")
+          for original, local in replacements.items():
+              html = html.replace(original, local)
+          html_path.write_text(html, encoding="utf-8")
+
+          report = {
+              "detectedCandidates": len(candidates),
+              "downloaded": downloaded,
+              "skipped": skipped,
+              "totalBytes": total,
+              "limits": {"maxFileBytes": max_each, "maxTotalBytes": max_total, "maxFiles": max_files}
+          }
+          (root / "video-capture-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+          print(f"Video capture: {len(downloaded)} downloaded, {len(skipped)} skipped, {total:,} bytes total.")
+          PY
+          python download_media.py
 
       - name: Audit offline resources
         run: |
@@ -245,6 +348,17 @@ jobs:
               report.append(f"{label}: {len(values)} references | embedded/data: {embedded} | external: {external} | other/local: {local} | empty: {empty}")
               if external:
                   report.append("  WARNING: some references still point to the internet.")
+          video_report_path = Path("output/video-capture-report.json")
+          if video_report_path.exists():
+              video_report = __import__("json").loads(video_report_path.read_text(encoding="utf-8"))
+              report += [
+                  f"Video candidates detected: {video_report['detectedCandidates']}",
+                  f"Direct video files downloaded: {len(video_report['downloaded'])}",
+                  f"Video bytes downloaded: {video_report['totalBytes']:,}",
+                  f"Video URLs skipped: {len(video_report['skipped'])}",
+              ]
+              for item in video_report["skipped"]:
+                  report.append(f"  SKIPPED: {item['reason']} | {item['url'][:180]}")
           report += [
               "",
               "Note: this audit checks common HTML resource attributes. CSS, canvas, iframe,",
@@ -267,19 +381,22 @@ jobs:
 
           Open page.html in a modern browser.
           SingleFile is used to embed page resources such as images, stylesheets and fonts
-          where the browser and website allow them to be fetched. The workflow also scrolls
-          the page to trigger lazy-loaded content before the final capture.
+          where the browser and website allow them to be fetched. Direct, publicly accessible
+          MP4/WebM/OGG/MOV files detected in the page are also downloaded into videos/ when
+          possible. The workflow scrolls the page to trigger lazy-loaded content before capture.
 
           Read CAPTURE-REPORT.txt for a resource audit. Any external references listed there
           may still require an internet connection. The fallback capture mode is less complete
           and may leave many resources online.
 
-          Only content made available to the browser is captured. This workflow does not
-          bypass access controls. Login-only content requires an authorized browser session,
-          and live/server-side features may not work offline.
+          Only direct video files that are publicly accessible without additional credentials
+          are downloaded. HLS/DASH streams, blob URLs, protected or DRM-controlled media,
+          login-gated media, and oversized/unreachable files are skipped and listed in
+          video-capture-report.json. This workflow does not bypass access controls or DRM.
+          Live/server-side features may not work offline.
           EOF
           cd output
-          zip -9 webpage-offline.zip page.html README.txt CAPTURE-REPORT.txt capture-metadata.json page-rendered.html capture-mode.txt 2>/dev/null || zip -9 webpage-offline.zip page.html README.txt CAPTURE-REPORT.txt
+          zip -9 -r webpage-offline.zip page.html README.txt CAPTURE-REPORT.txt capture-metadata.json video-capture-report.json page-rendered.html capture-mode.txt videos 2>/dev/null || zip -9 webpage-offline.zip page.html README.txt CAPTURE-REPORT.txt
 
       - name: Publish ZIP as GitHub Release
         uses: softprops/action-gh-release@v2
