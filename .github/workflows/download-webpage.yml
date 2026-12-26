@@ -130,6 +130,145 @@ jobs:
           cd output
           zip -9 webpage-offline.zip page.html README.txt page-rendered.html 2>/dev/null || zip -9 webpage-offline.zip page.html README.txt
 
+      - name: Upload ZIP to Magicode
+        env:
+          ZIP_PATH: output/webpage-offline.zip
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import time
+          import uuid
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          BASE = "https://send.magicode.me"
+          FILE = Path(os.environ["ZIP_PATH"])
+          CHUNK_SIZE = 2 * 1024 * 1024
+          MAX_RETRIES = 5
+
+          if not FILE.is_file() or FILE.stat().st_size == 0:
+              raise SystemExit("ZIP file is missing or empty.")
+
+          size = FILE.stat().st_size
+          filename = FILE.name
+          print(f"Preparing Magicode upload: {filename} ({size:,} bytes, {size / 1024 / 1024:.2f} MiB)")
+
+          def request_json(url, data, headers=None, timeout=120):
+              req = urllib.request.Request(url, data=data, headers=headers or {}, method="POST")
+              with urllib.request.urlopen(req, timeout=timeout) as response:
+                  raw = response.read()
+              try:
+                  return json.loads(raw.decode("utf-8"))
+              except Exception as exc:
+                  raise RuntimeError(f"Magicode returned a non-JSON response: {raw[:300]!r}") from exc
+
+          prep_body = json.dumps({"size": size, "filename": filename}).encode("utf-8")
+          prep_headers = {
+              "Content-Type": "application/json; charset=utf-8",
+              "Accept": "application/json, text/javascript, */*; q=0.01",
+              "X-Requested-With": "XMLHttpRequest",
+          }
+          prep = request_json(BASE + "/send-file/prep-upload", prep_body, prep_headers)
+          payload = prep.get("data", prep) if isinstance(prep, dict) else {}
+          key_upload = payload.get("keyUpload") or prep.get("keyUpload")
+          key_file = payload.get("keyFile") or prep.get("keyFile")
+          if not key_upload or not key_file:
+              raise RuntimeError("Magicode preparation response did not contain keyUpload and keyFile.")
+          print("Magicode upload session created.")
+
+          started = time.monotonic()
+          uploaded = 0
+          chunks = (size + CHUNK_SIZE - 1) // CHUNK_SIZE
+          retry_count = 0
+          final_response = None
+
+          with FILE.open("rb") as stream:
+              for index in range(chunks):
+                  chunk = stream.read(CHUNK_SIZE)
+                  position = uploaded
+                  length = len(chunk)
+                  boundary = "----ChatGPTMagicode" + uuid.uuid4().hex
+                  body = (
+                      f"--{boundary}\r\n"
+                      f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+                      "Content-Type: application/octet-stream\r\n\r\n"
+                  ).encode("utf-8") + chunk + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+                  query = urllib.parse.urlencode({
+                      "position": position,
+                      "length": length,
+                      "keyUpload": key_upload,
+                      "keyFile": key_file,
+                  })
+                  url = BASE + "/send-file/data-upload?" + query
+                  headers = {
+                      "Content-Type": f"multipart/form-data; boundary={boundary}",
+                      "Accept": "application/json, text/javascript, */*; q=0.01",
+                      "X-Requested-With": "XMLHttpRequest",
+                  }
+
+                  chunk_started = time.monotonic()
+                  for attempt in range(1, MAX_RETRIES + 1):
+                      try:
+                          result = request_json(url, body, headers)
+                          if not isinstance(result, dict) or result.get("ok") is not True:
+                              raise RuntimeError(f"Upload response was not successful: {str(result)[:300]}")
+                          final_response = result
+                          break
+                      except Exception as exc:
+                          if attempt == MAX_RETRIES:
+                              raise RuntimeError(f"Chunk {index + 1}/{chunks} failed after {MAX_RETRIES} attempts: {exc}") from exc
+                          retry_count += 1
+                          wait = min(2 ** (attempt - 1), 16)
+                          print(f"Chunk {index + 1}/{chunks}: attempt {attempt} failed; retrying in {wait}s ({exc})")
+                          time.sleep(wait)
+
+                  elapsed = max(time.monotonic() - chunk_started, 0.001)
+                  uploaded += length
+                  mib_s = (length / 1024 / 1024) / elapsed
+                  mbps = mib_s * 8.388608
+                  print(
+                      f"Chunk {index + 1}/{chunks}: {uploaded:,}/{size:,} bytes "
+                      f"({uploaded / size * 100:.1f}%) | {elapsed:.2f}s | "
+                      f"{mib_s:.2f} MiB/s ({mbps:.2f} Mbps)"
+                  )
+
+          upload_seconds = time.monotonic() - started
+          if uploaded != size:
+              raise RuntimeError(f"Upload size mismatch: sent {uploaded} of {size} bytes.")
+          if not isinstance(final_response, dict) or final_response.get("end") is not True:
+              raise RuntimeError(f"Magicode did not confirm the completed upload: {final_response!r}")
+
+          total_mib = size / 1024 / 1024
+          average_mib_s = total_mib / max(upload_seconds, 0.001)
+          average_mbps = average_mib_s * 8.388608
+          total_seconds = time.monotonic() - started
+
+          share_url = f"{BASE}/send-file/file/{key_file}/view"
+          if len(key_file) > 12:
+              masked_key = key_file[:6] + "***" + key_file[-6:]
+          else:
+              masked_key = "***"
+          masked_url = f"{BASE}/send-file/file/{masked_key}/view"
+
+          print("Magicode upload completed and verified.")
+          print(f"Upload duration: {upload_seconds:.2f}s")
+          print(f"Average speed: {average_mib_s:.2f} MiB/s ({average_mbps:.2f} Mbps)")
+          print(f"Retries: {retry_count}")
+          print(f"Share link: {masked_url}")
+
+          # The displayed URL is masked, while the Markdown target remains the real clickable URL.
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Magicode upload complete\n\n")
+              summary.write(f"- File: `{filename}` ({total_mib:.2f} MiB)\n")
+              summary.write(f"- Upload time: {upload_seconds:.2f}s\n")
+              summary.write(f"- Average speed: {average_mib_s:.2f} MiB/s ({average_mbps:.2f} Mbps)\n")
+              summary.write(f"- Retries: {retry_count}\n")
+              summary.write(f"- Download: [{masked_url}]({share_url})\n")
+          PY
+
       - name: Upload offline webpage
         uses: actions/upload-artifact@v4
         with:
