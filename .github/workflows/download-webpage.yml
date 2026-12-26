@@ -268,7 +268,7 @@ jobs:
               summary.write(f"- Upload time: {upload_seconds:.2f}s\n")
               summary.write(f"- Average speed: {average_mib_s:.2f} MiB/s ({average_mbps:.2f} Mbps)\n")
               summary.write(f"- Retries: {retry_count}\n")
-              summary.write(f"- Download: [{masked_url}]({share_url})\n")
+              summary.write(f"- Download: [{share_url}]({share_url})\n")
           PY
 
       - name: Upload offline webpage
