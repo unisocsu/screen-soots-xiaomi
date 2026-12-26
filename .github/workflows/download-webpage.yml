@@ -261,14 +261,14 @@ jobs:
           print(f"Retries: {retry_count}")
           print(f"Share link: {masked_url}")
 
-          # The displayed URL is masked, while the Markdown target remains the real clickable URL.
+          # Keep the real share URL out of the public workflow summary.
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write("## Magicode upload complete\n\n")
               summary.write(f"- File: `{filename}` ({total_mib:.2f} MiB)\n")
               summary.write(f"- Upload time: {upload_seconds:.2f}s\n")
               summary.write(f"- Average speed: {average_mib_s:.2f} MiB/s ({average_mbps:.2f} Mbps)\n")
               summary.write(f"- Retries: {retry_count}\n")
-              summary.write(f"- Download: [{share_url}]({share_url})\n")
+              summary.write(f"- Download link (masked): `{masked_url}`\\n")
           PY
 
       - name: Upload offline webpage
