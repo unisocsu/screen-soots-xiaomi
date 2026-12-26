@@ -14,7 +14,7 @@ permissions:
 jobs:
   download:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - name: Validate URL
         env:
@@ -222,10 +222,11 @@ jobs:
           audit.feed(html)
 
           def classify(values):
-              embedded = sum(1 for value in values if value.startswith("data:") or value.startswith("blob:") or not value)
+              embedded = sum(1 for value in values if value.startswith(("data:", "blob:")))
               external = sum(1 for value in values if value.startswith(("http://", "https://", "//")))
-              local = len(values) - embedded - external
-              return embedded, external, local
+              empty = sum(1 for value in values if not value)
+              local = len(values) - embedded - external - empty
+              return embedded, external, local, empty
 
           report = [
               "Offline capture resource audit",
@@ -240,8 +241,8 @@ jobs:
               ("Scripts", audit.scripts),
               ("Media/source elements", audit.media),
           ]:
-              embedded, external, local = classify(values)
-              report.append(f"{label}: {len(values)} references | embedded/data: {embedded} | external: {external} | other/local: {local}")
+              embedded, external, local, empty = classify(values)
+              report.append(f"{label}: {len(values)} references | embedded/data: {embedded} | external: {external} | other/local: {local} | empty: {empty}")
               if external:
                   report.append("  WARNING: some references still point to the internet.")
           report += [
