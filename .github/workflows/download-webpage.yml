@@ -34,13 +34,14 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Install Chromium and SingleFile
         run: |
           npx --yes playwright install --with-deps chromium
           npm install --global single-file-cli
           npm install --no-save playwright
+          single-file --version
           CHROME="$(find "$HOME/.cache/ms-playwright" -type f -name chrome -perm -u+x | head -n 1)"
           if [ -z "$CHROME" ]; then
             echo "Could not find the installed Chromium executable."
@@ -48,13 +49,14 @@ jobs:
           fi
           echo "CHROME_PATH=$CHROME" >> "$GITHUB_ENV"
 
-      - name: Save the page visible to the browser
+      - name: Capture page and load deferred content
         env:
           PAGE_URL: ${{ inputs.url }}
         run: |
           mkdir -p output
           cat > capture.cjs <<'JS'
           const { chromium } = require("playwright");
+          const fs = require("fs");
 
           (async () => {
             const url = process.env.PAGE_URL;
@@ -69,28 +71,87 @@ jobs:
                 viewport: { width: 1440, height: 1000 },
                 deviceScaleFactor: 1
               });
+              page.setDefaultNavigationTimeout(120000);
+              page.setDefaultTimeout(30000);
 
-              page.setDefaultNavigationTimeout(90000);
-              await page.goto(url, { waitUntil: "domcontentloaded", timeout: 90000 });
+              const failedRequests = [];
+              page.on("requestfailed", request => {
+                failedRequests.push({
+                  url: request.url(),
+                  error: request.failure()?.errorText || "unknown"
+                });
+              });
+
+              await page.goto(url, { waitUntil: "domcontentloaded", timeout: 120000 });
               await page.waitForTimeout(5000);
 
-              // Scroll through the already accessible page so lazy-loaded visible content
-              // has a chance to appear. This does not access hidden files or bypass access controls.
-              await page.evaluate(async () => {
-                const step = Math.max(500, Math.floor(window.innerHeight * 0.8));
-                for (let y = 0; y < document.body.scrollHeight; y += step) {
-                  window.scrollTo(0, y);
-                  await new Promise(resolve => setTimeout(resolve, 250));
+              // Ask the page to eagerly load native lazy images, then scroll in
+              // small increments so intersection-observer based content is triggered.
+              await page.evaluate(() => {
+                for (const image of document.images) {
+                  image.loading = "eager";
+                  image.fetchPriority = "high";
                 }
-                window.scrollTo(0, 0);
               });
-              await page.waitForTimeout(1500);
 
-              // SingleFile is used as a browser-side capture through its CLI.
-              // Save a regular rendered HTML fallback as well, in case SingleFile
-              // cannot capture a particular site.
-              const html = await page.content();
-              require("fs").writeFileSync("output/page-rendered.html", html, "utf8");
+              let previousHeight = 0;
+              let stableBottomPasses = 0;
+              for (let pass = 0; pass < 80; pass++) {
+                const state = await page.evaluate(async () => {
+                  const step = Math.max(400, Math.floor(window.innerHeight * 0.7));
+                  window.scrollBy(0, step);
+                  const images = [...document.images].filter(img => {
+                    const rect = img.getBoundingClientRect();
+                    return rect.bottom >= 0 && rect.top <= window.innerHeight * 2;
+                  });
+                  await Promise.all(images.map(img => {
+                    if (img.complete) return Promise.resolve();
+                    return new Promise(resolve => {
+                      const timer = setTimeout(resolve, 2500);
+                      img.addEventListener("load", () => { clearTimeout(timer); resolve(); }, { once: true });
+                      img.addEventListener("error", () => { clearTimeout(timer); resolve(); }, { once: true });
+                    });
+                  }));
+                  const height = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+                  return {
+                    height,
+                    atBottom: window.scrollY + window.innerHeight >= height - 10,
+                    imageCount: document.images.length,
+                    loadedImages: [...document.images].filter(img => img.complete && img.naturalWidth > 0).length
+                  };
+                });
+
+                if (state.atBottom && state.height === previousHeight) stableBottomPasses++;
+                else stableBottomPasses = 0;
+                previousHeight = state.height;
+
+                if (pass % 10 === 0) {
+                  console.log(`Scroll pass ${pass + 1}: ${state.imageCount} images, ${state.loadedImages} loaded, height ${state.height}px`);
+                }
+                if (stableBottomPasses >= 3) break;
+                await page.waitForTimeout(700);
+              }
+
+              await page.evaluate(() => window.scrollTo(0, 0));
+              await page.waitForTimeout(1500);
+              await page.waitForLoadState("networkidle", { timeout: 20000 }).catch(() => {
+                console.log("Network did not become fully idle; continuing after the bounded wait.");
+              });
+
+              const stats = await page.evaluate(() => ({
+                title: document.title,
+                imageElements: document.images.length,
+                loadedImages: [...document.images].filter(img => img.complete && img.naturalWidth > 0).length,
+                brokenImages: [...document.images].filter(img => img.complete && img.naturalWidth === 0).length,
+                resourceCount: performance.getEntriesByType("resource").length
+              }));
+              fs.writeFileSync("output/capture-metadata.json", JSON.stringify({
+                ...stats,
+                failedRequests
+              }, null, 2), "utf8");
+              fs.writeFileSync("output/page-rendered.html", await page.content(), "utf8");
+              console.log(`Pre-capture scan: ${stats.loadedImages}/${stats.imageElements} images loaded; ${stats.brokenImages} broken; ${stats.resourceCount} resources observed.`);
+              if (failedRequests.length) console.log(`Browser reported ${failedRequests.length} failed requests during pre-capture.`);
             } finally {
               await browser.close();
             }
@@ -100,13 +161,99 @@ jobs:
           });
           JS
           node capture.cjs
-          single-file "$PAGE_URL" output/page.html --browser-executable-path="$CHROME_PATH" || {
-            echo "SingleFile capture failed; keeping the browser-rendered HTML fallback."
-          }
+
+          # SingleFile performs the actual self-contained archive capture. Its own
+          # deferred-content pass is enabled in addition to the Playwright pre-scroll.
+          single-file "$PAGE_URL" output/page.html \
+            --browser-executable-path="$CHROME_PATH" \
+            --browser-wait-until=networkIdle \
+            --browser-wait-delay=5000 \
+            --browser-load-max-time=120000 \
+            --load-deferred-content=true \
+            --load-deferred-content-keep-emulated-screen-size=true || {
+              echo "WARNING: SingleFile capture failed; using the rendered HTML fallback."
+              cp output/page-rendered.html output/page.html
+              echo "fallback" > output/capture-mode.txt
+            }
           if [ ! -s output/page.html ]; then
-            cp output/page-rendered.html output/page.html
+            echo "No usable HTML capture was produced."
+            exit 1
           fi
-          test -s output/page.html
+          if [ ! -f output/capture-mode.txt ]; then
+            echo "singlefile" > output/capture-mode.txt
+          fi
+
+      - name: Audit offline resources
+        run: |
+          python - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          class ResourceAudit(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.images = []
+                  self.stylesheets = []
+                  self.scripts = []
+                  self.media = []
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == "img":
+                      self.images.append(attrs.get("src", ""))
+                  elif tag == "source":
+                      value = attrs.get("src", "")
+                      if value:
+                          self.media.append(value)
+                  elif tag == "link" and "stylesheet" in attrs.get("rel", "").lower():
+                      self.stylesheets.append(attrs.get("href", ""))
+                  elif tag == "script":
+                      value = attrs.get("src", "")
+                      if value:
+                          self.scripts.append(value)
+                  elif tag in ("video", "audio"):
+                      value = attrs.get("src", "")
+                      if value:
+                          self.media.append(value)
+
+          html = Path("output/page.html").read_text(encoding="utf-8", errors="replace")
+          audit = ResourceAudit()
+          audit.feed(html)
+
+          def classify(values):
+              embedded = sum(1 for value in values if value.startswith("data:") or value.startswith("blob:") or not value)
+              external = sum(1 for value in values if value.startswith(("http://", "https://", "//")))
+              local = len(values) - embedded - external
+              return embedded, external, local
+
+          report = [
+              "Offline capture resource audit",
+              "===============================",
+              f"Capture mode: {Path('output/capture-mode.txt').read_text().strip()}",
+              f"HTML size: {Path('output/page.html').stat().st_size:,} bytes",
+              ""
+          ]
+          for label, values in [
+              ("Images", audit.images),
+              ("Stylesheets", audit.stylesheets),
+              ("Scripts", audit.scripts),
+              ("Media/source elements", audit.media),
+          ]:
+              embedded, external, local = classify(values)
+              report.append(f"{label}: {len(values)} references | embedded/data: {embedded} | external: {external} | other/local: {local}")
+              if external:
+                  report.append("  WARNING: some references still point to the internet.")
+          report += [
+              "",
+              "Note: this audit checks common HTML resource attributes. CSS, canvas, iframe,",
+              "web fonts, and resources created dynamically may need separate inspection.",
+              "SingleFile embeds many page resources, but no browser-based capture can guarantee",
+              "that every protected, blocked, cross-origin, or dynamically generated resource is saved."
+          ]
+          Path("output/CAPTURE-REPORT.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
+          print("\n".join(report))
+          PY
 
       - name: Add a readme and create ZIP
         env:
@@ -118,17 +265,20 @@ jobs:
           Original URL: $PAGE_URL
 
           Open page.html in a modern browser.
-          The primary file is a SingleFile capture when available. Otherwise it is
-          the rendered HTML received by the browser, which may still reference online
-          images, stylesheets, or scripts.
+          SingleFile is used to embed page resources such as images, stylesheets and fonts
+          where the browser and website allow them to be fetched. The workflow also scrolls
+          the page to trigger lazy-loaded content before the final capture.
 
-          Only content the page makes available to the browser is captured.
-          This workflow does not download hidden files or bypass access controls.
-          Login-only content may require an authorized session, and live/server-side
-          features may not work offline.
+          Read CAPTURE-REPORT.txt for a resource audit. Any external references listed there
+          may still require an internet connection. The fallback capture mode is less complete
+          and may leave many resources online.
+
+          Only content made available to the browser is captured. This workflow does not
+          bypass access controls. Login-only content requires an authorized browser session,
+          and live/server-side features may not work offline.
           EOF
           cd output
-          zip -9 webpage-offline.zip page.html README.txt page-rendered.html 2>/dev/null || zip -9 webpage-offline.zip page.html README.txt
+          zip -9 webpage-offline.zip page.html README.txt CAPTURE-REPORT.txt capture-metadata.json page-rendered.html capture-mode.txt 2>/dev/null || zip -9 webpage-offline.zip page.html README.txt CAPTURE-REPORT.txt
 
       - name: Publish ZIP as GitHub Release
         uses: softprops/action-gh-release@v2
